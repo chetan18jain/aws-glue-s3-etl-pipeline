@@ -6,26 +6,20 @@ the curated bucket for Athena. Job bookmarks are enabled so reruns
 only process new raw files (see infra/glue_job_args.md).
 
 This file targets the Glue runtime (awsglue modules); the identical
-transformation runs locally via src/local_run.py.
+transformation runs locally via src/local_run.py. Both import the
+shared transform from src/transforms.py (plain PySpark only).
 """
+import os
 import sys
 from awsglue.context import GlueContext
 from awsglue.job import Job
 from awsglue.utils import getResolvedOptions
 from pyspark.context import SparkContext
-from pyspark.sql import functions as F
 
-def transform(df):
-    """Cleanse raw sales: dedupe, type, derive amount + date parts."""
-    return (df.dropDuplicates(["sale_id"])
-            .withColumn("sale_date", F.to_date("sale_date"))
-            .withColumn("quantity", F.col("quantity").cast("int"))
-            .withColumn("unit_price", F.col("unit_price").cast("decimal(12,2)"))
-            .withColumn("amount", F.col("quantity") * F.col("unit_price"))
-            .withColumn("year", F.year("sale_date"))
-            .withColumn("month", F.month("sale_date"))
-            .withColumn("day", F.dayofmonth("sale_date"))
-            .filter(F.col("quantity") > 0))
+# The job script's own directory is not guaranteed to be on sys.path
+# in the Glue runtime; add it so the shared transform is importable.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from transforms import transform
 
 def main():
     args = getResolvedOptions(sys.argv, ["JOB_NAME", "raw_path", "curated_path"])
