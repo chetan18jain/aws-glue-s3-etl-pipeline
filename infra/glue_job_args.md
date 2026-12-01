@@ -19,6 +19,10 @@ recorded in this repo.
   the processed raw files in the bookmark store, so a rerun only reads
   files that arrived after the last successful run. Reset the bookmark
   (Glue console: job -> Runs -> Reset bookmark) to force a full reload.
+  Bookmarks only track the read because `src/glue_job.py` reads through
+  `create_dynamic_frame.from_options` with `transformation_ctx="read_raw"`;
+  a plain `spark.read.csv` would bypass the tracker and re-read the
+  whole prefix on every run.
 - **Worker type:** G.1X, 2 workers is plenty for the demo volumes;
   scale workers, not worker size, for larger extracts.
 - **Retries:** 1, with a job timeout of 60 minutes.

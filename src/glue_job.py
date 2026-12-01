@@ -3,7 +3,10 @@
 Reads raw sales extracts from the raw bucket, applies the shared
 cleansing rules, and writes Parquet partitioned by year/month/day to
 the curated bucket for Athena. Job bookmarks are enabled so reruns
-only process new raw files (see infra/glue_job_args.md).
+only process new raw files (see infra/glue_job_args.md) — which only
+works because the read goes through the Glue DynamicFrame source API
+with a transformation_ctx; a plain spark.read.csv would bypass the
+bookmark tracker entirely.
 
 This file targets the Glue runtime (awsglue modules); the identical
 transformation runs locally via src/local_run.py. Both import the
@@ -25,17 +28,29 @@ def main():
     args = getResolvedOptions(sys.argv, ["JOB_NAME", "raw_path", "curated_path"])
     sc = SparkContext()
     glue_context = GlueContext(sc)
-    spark = glue_context.spark_session
     job = Job(glue_context)
     job.init(args["JOB_NAME"], args)
 
-    raw = (spark.read.option("header", "true")
-           .option("inferSchema", "true").csv(args["raw_path"]))
+    # Read through the DynamicFrame source API, not spark.read.csv:
+    # only a DynamicFrame read with a transformation_ctx is tracked by
+    # the job-bookmark store, so a rerun skips files processed in
+    # earlier successful runs. The DataFrame API read bypasses
+    # bookmarks entirely and would re-read the whole prefix every run.
+    # "recurse": True picks up files in sub-prefixes under --raw_path.
+    raw_dyf = glue_context.create_dynamic_frame.from_options(
+        connection_type="s3",
+        connection_options={"paths": [args["raw_path"]],
+                            "recurse": True},
+        format="csv",
+        format_options={"withHeader": True},
+        transformation_ctx="read_raw",
+    )
+    raw = raw_dyf.toDF()
     curated = transform(raw)
 
-    # DynamicFrame conversion keeps Glue bookmarks/catalog integration;
-    # the write itself is partitioned Parquet with a bounded file count
-    # per partition (coalesce) to keep Athena scans cheap.
+    # Write as a DynamicFrame so the partitioned Parquet write stays
+    # inside Glue's catalog/bookmark machinery; coalesce bounds the
+    # file count per partition to keep Athena scans cheap.
     dynamic = glue_context.create_dynamic_frame_from_rdd(
         curated.rdd, "curated", transformation_ctx="curated")
     glue_context.write_dynamic_frame.from_options(
