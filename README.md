@@ -12,7 +12,9 @@ whole flow can be demoed without an AWS account.
 S3 raw bucket                 Glue job (PySpark)              S3 curated bucket
 sales/*.csv   ------------->  dedupe, types, amount,   ---->  Parquet partitioned
 (bookmarks track               date parts                     by year/month/day
- processed files)                                               |
+ processed files — but only
+ via a DynamicFrame read;
+ see "Bookmarks" below)                                    |
                                                                 v
                                                         Athena (sql/athena_queries.sql)
                                                         via Glue Data Catalog
@@ -48,6 +50,24 @@ spark-submit src/local_run.py --raw data/raw/sales.csv --out data/curated
    `sales_curated` catalog table (or use partition projection).
 4. Query from Athena with `sql/athena_queries.sql`.
 
+## Bookmarks: the read path matters
+
+Enabling job bookmarks is not enough on its own. Glue's bookmark store
+only tracks reads that go through the **DynamicFrame source API with a
+`transformation_ctx`** — `create_dynamic_frame.from_options(...,
+transformation_ctx="read_raw")`, as in `src/glue_job.py`. A plain
+`spark.read.csv` on the same prefix **bypasses the tracker entirely**:
+bookmarks stay enabled, the job still succeeds, and every rerun silently
+re-reads the whole raw prefix, so the "incremental" load is incremental
+in name only.
+
+The same rule applies to the write side: the job writes through a
+DynamicFrame with its own `transformation_ctx`, and `job.commit()` is
+what persists the processed-file list. To force a full reload, reset
+the bookmark in the Glue console (job -> Runs -> Reset bookmark) rather
+than deleting output files. Full settings are in
+`infra/glue_job_args.md`.
+
 ## Cost / performance notes
 
 - **Partitioning cuts scan cost** — Athena charges per byte scanned;
@@ -62,4 +82,6 @@ spark-submit src/local_run.py --raw data/raw/sales.csv --out data/curated
   rows.
 - **Bookmarks over reprocessing** — Glue bookmarks make reruns
   incremental: you pay to process each raw file once, not on every
-  schedule tick.
+  schedule tick — but only when the read goes through the DynamicFrame
+  API (see "Bookmarks: the read path matters" above). A DataFrame-API
+  read silently disables the whole mechanism.
