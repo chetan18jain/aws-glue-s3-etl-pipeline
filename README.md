@@ -68,6 +68,58 @@ the bookmark in the Glue console (job -> Runs -> Reset bookmark) rather
 than deleting output files. Full settings are in
 `infra/glue_job_args.md`.
 
+## Testing the transform
+
+The cleansing logic lives in `src/transforms.py` as plain PySpark —
+no `awsglue` imports — precisely so it can be unit-tested without an
+AWS account. The Glue job (`src/glue_job.py`) is thin glue around it:
+DynamicFrame in, `transform()`, DynamicFrame out. Keep it that way —
+every rule worth testing lives in `transform()`, so a test written
+once covers both the local runner and the deployed job.
+
+A test needs only a local Spark session:
+
+```python
+# tests/test_transforms.py
+import pytest
+from pyspark.sql import SparkSession
+from src.transforms import transform
+
+@pytest.fixture(scope="module")
+def spark():
+    return (SparkSession.builder.master("local[2]")
+            .appName("transform-tests").getOrCreate())
+
+def test_dedupe_amount_and_date_parts(spark):
+    raw = spark.createDataFrame([
+        ("S1", "2026-01-05", 2, "10.00"),
+        ("S1", "2026-01-05", 2, "10.00"),   # exact duplicate
+        ("S2", "2026-01-06", 0, "5.00"),    # zero quantity: filtered
+        ("S3", "2026-01-06", 3, "7.50"),
+    ], ["sale_id", "sale_date", "quantity", "unit_price"])
+    out = transform(raw)
+    assert out.count() == 2
+    s3 = out.filter("sale_id = 'S3'").collect()[0]
+    assert float(s3["amount"]) == 22.50
+    assert (s3["year"], s3["month"], s3["day"]) == (2026, 1, 6)
+```
+
+```bash
+python -m pytest tests/        # from the repo root
+```
+
+Two things the tests deliberately do **not** assert:
+
+- **Which duplicate survives.** `dropDuplicates(["sale_id"])` keeps
+  one row per key but does not promise which one — so test the row
+  count and the surviving values, not the identity of the kept row.
+  (If "latest wins" ever matters, the dedupe needs an explicit
+  ordering, as in the kafka-spark-streaming-pipeline loader.)
+- **The Glue job itself.** `glue_job.py` imports `awsglue`, which
+  does not exist outside the Glue runtime, so it cannot run locally.
+  That is fine as long as it stays thin: anything untestable in the
+  job file is a sign logic leaked out of `transforms.py`.
+
 ## Cost / performance notes
 
 - **Partitioning cuts scan cost** — Athena charges per byte scanned;
