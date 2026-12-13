@@ -15,7 +15,7 @@ import sys
 from pyspark.sql import SparkSession
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from transforms import transform
+from transforms import split_valid_invalid
 
 def main():
     parser = argparse.ArgumentParser()
@@ -25,7 +25,11 @@ def main():
     spark = (SparkSession.builder.appName("glue-local-run").getOrCreate())
     raw = (spark.read.option("header", "true")
            .option("inferSchema", "true").csv(args.raw))
-    curated = transform(raw)
+    curated, rejected = split_valid_invalid(raw)
+    rejected_count = rejected.count()
+    print(f"Rows rejected: {rejected_count}")
+    if rejected_count:
+        rejected.show(truncate=False)
     (curated.coalesce(1).write.mode("overwrite")
      .partitionBy("year", "month", "day").parquet(args.out))
     print(f"Wrote {curated.count()} rows -> {args.out}")

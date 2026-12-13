@@ -24,6 +24,7 @@ sales/*.csv   ------------->  dedupe, types, amount,   ---->  Parquet partitione
 
 ```
 src/glue_job.py             Glue-runtime job (DynamicFrame + bookmarks)
+src/transforms.py           shared cleansing + valid/invalid split (plain PySpark)
 src/local_run.py            identical transform, plain PySpark, local folders
 src/generate_sample_data.py sample raw sales CSV
 sql/athena_queries.sql      example Athena queries over the output
@@ -68,6 +69,26 @@ the bookmark in the Glue console (job -> Runs -> Reset bookmark) rather
 than deleting output files. Full settings are in
 `infra/glue_job_args.md`.
 
+## Bad rows: split out, not silently absorbed
+
+The first version of the transform only filtered `quantity > 0`. A row
+with an unparseable `sale_date` or `unit_price` cast to NULL and still
+landed in the curated output — NULL `year`/`month`/`day` partition
+values, NULL `amount` — while a zero-quantity row vanished with no
+trace. Both failure modes are silent, and the NULL partitions then
+poison every Athena query that forgets to exclude them.
+
+`split_valid_invalid()` in `src/transforms.py` returns both sides
+instead: valid rows cleansed as before, and invalid rows in their
+original shape plus a `rejection_reason` naming every rule they broke
+(missing `sale_id`, unparseable date, quantity missing or <= 0,
+unit_price missing or negative). Failed casts produce NULL in Spark,
+so checking the parsed columns catches absent values and unparseable
+text in one test. Both callers log the rejected count, and the local
+runner prints the rejected rows; writing them to a quarantine prefix
+is the natural next step. A raw extract missing a required column
+fails before any Spark job starts, with the missing names listed.
+
 ## Testing the transform
 
 The cleansing logic lives in `src/transforms.py` as plain PySpark —
@@ -94,7 +115,7 @@ def test_dedupe_amount_and_date_parts(spark):
     raw = spark.createDataFrame([
         ("S1", "2026-01-05", 2, "10.00"),
         ("S1", "2026-01-05", 2, "10.00"),   # exact duplicate
-        ("S2", "2026-01-06", 0, "5.00"),    # zero quantity: filtered
+        ("S2", "2026-01-06", 0, "5.00"),    # zero quantity: rejected
         ("S3", "2026-01-06", 3, "7.50"),
     ], ["sale_id", "sale_date", "quantity", "unit_price"])
     out = transform(raw)

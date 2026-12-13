@@ -22,7 +22,7 @@ from pyspark.context import SparkContext
 # The job script's own directory is not guaranteed to be on sys.path
 # in the Glue runtime; add it so the shared transform is importable.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from transforms import transform
+from transforms import split_valid_invalid
 
 def main():
     args = getResolvedOptions(sys.argv, ["JOB_NAME", "raw_path", "curated_path"])
@@ -46,7 +46,10 @@ def main():
         transformation_ctx="read_raw",
     )
     raw = raw_dyf.toDF()
-    curated = transform(raw)
+    curated, rejected = split_valid_invalid(raw)
+    # Bad rows no longer land in curated as NULL partitions; the
+    # count in the job log is the trace they leave (see transforms.py).
+    print(f"Rows rejected: {rejected.count()}")
 
     # Write as a DynamicFrame so the partitioned Parquet write stays
     # inside Glue's catalog/bookmark machinery; coalesce bounds the
