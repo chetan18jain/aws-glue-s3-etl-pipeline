@@ -21,6 +21,22 @@ from pyspark.sql import functions as F
 REQUIRED_COLUMNS = ("sale_id", "sale_date", "quantity", "unit_price")
 
 
+def is_empty_extract(columns) -> bool:
+    """True when a read came back with no schema at all.
+
+    With job bookmarks on, a rerun with no new raw files reads an
+    empty DynamicFrame whose DataFrame has no columns. That is a
+    legitimate "nothing new" run, not a schema error — callers check
+    this first and finish as a clean no-op, instead of letting
+    validate_columns() report every required column missing and fail
+    the job (which also skips job.commit(), so the bookmark never
+    advances and every scheduled rerun fails the same way). A read
+    with SOME columns is not empty: a renamed/missing required column
+    must still fail loudly in validate_columns().
+    """
+    return len(columns) == 0
+
+
 def validate_columns(columns) -> None:
     """Fail loudly, before any Spark job starts, on a renamed column.
 

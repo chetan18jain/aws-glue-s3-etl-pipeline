@@ -69,6 +69,17 @@ the bookmark in the Glue console (job -> Runs -> Reset bookmark) rather
 than deleting output files. Full settings are in
 `infra/glue_job_args.md`.
 
+Two ordering rules keep bookmarks honest. A rerun with **no new
+files** reads an empty DynamicFrame with no columns at all — the job
+treats that as a clean no-op (`is_empty_extract()` in
+`src/transforms.py`), commits, and exits successfully, instead of
+failing on "missing required columns" and never advancing the
+bookmark. And the row count for the log is taken **before** the
+write, never after: a `count()` after the write recomputes the whole
+lineage, and if that logging step throws, `job.commit()` is skipped
+even though the data landed — the next run then reprocesses the same
+files and appends a duplicate copy of every row.
+
 ## Bad rows: split out, not silently absorbed
 
 The first version of the transform only filtered `quantity > 0`. A row

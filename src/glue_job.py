@@ -22,7 +22,7 @@ from pyspark.context import SparkContext
 # The job script's own directory is not guaranteed to be on sys.path
 # in the Glue runtime; add it so the shared transform is importable.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from transforms import split_valid_invalid
+from transforms import is_empty_extract, split_valid_invalid
 
 def main():
     args = getResolvedOptions(sys.argv, ["JOB_NAME", "raw_path", "curated_path"])
@@ -46,10 +46,25 @@ def main():
         transformation_ctx="read_raw",
     )
     raw = raw_dyf.toDF()
+    if is_empty_extract(raw.columns):
+        # Bookmarks left no new files: the read has no schema. That
+        # is a clean no-op, not a missing-columns failure — commit so
+        # the bookmark state persists and exit successfully.
+        print("No new raw files since last run; nothing to do.")
+        job.commit()
+        return
     curated, rejected = split_valid_invalid(raw)
     # Bad rows no longer land in curated as NULL partitions; the
     # count in the job log is the trace they leave (see transforms.py).
     print(f"Rows rejected: {rejected.count()}")
+    # Count BEFORE the write, never after. A count() after the write
+    # recomputes the whole lineage (re-reading the raw files), and if
+    # that logging step throws, job.commit() below is skipped even
+    # though the data already landed — the bookmark does not advance,
+    # so the next run reprocesses the same files and appends a second
+    # copy of every row. Counting first keeps every failure on the
+    # safe side of the write.
+    rows_to_write = curated.count()
 
     # Write as a DynamicFrame so the partitioned Parquet write stays
     # inside Glue's catalog/bookmark machinery; coalesce bounds the
@@ -64,7 +79,7 @@ def main():
         format="parquet",
         transformation_ctx="write_curated",
     )
-    print(f"Rows written: {curated.count()}")
+    print(f"Rows written: {rows_to_write}")
     job.commit()
 
 if __name__ == "__main__":
