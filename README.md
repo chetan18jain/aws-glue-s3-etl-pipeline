@@ -92,10 +92,15 @@ poison every Athena query that forgets to exclude them.
 `split_valid_invalid()` in `src/transforms.py` returns both sides
 instead: valid rows cleansed as before, and invalid rows in their
 original shape plus a `rejection_reason` naming every rule they broke
-(missing `sale_id`, unparseable date, quantity missing or <= 0,
-unit_price missing or negative). Failed casts produce NULL in Spark,
-so checking the parsed columns catches absent values and unparseable
-text in one test. Both callers log the rejected count, and the local
+(missing `sale_id`, unparseable date, quantity missing, fractional
+or <= 0, unit_price missing or negative). Failed casts produce NULL
+in Spark, so checking the parsed columns catches absent values and
+unparseable text in one test. Quantity needs one extra guard: it is
+parsed as a decimal and compared with its truncated value, because
+casting straight to int truncates instead of failing —
+`cast("2.9" as int)` is 2, so a fractional quantity used to land in
+curated as a whole number with `amount` computed on the truncated
+value. `"2.0"` still passes: its value really is whole. Both callers log the rejected count, and the local
 runner prints the rejected rows; writing them to a quarantine prefix
 is the natural next step. A raw extract missing a required column
 fails before any Spark job starts, with the missing names listed.
