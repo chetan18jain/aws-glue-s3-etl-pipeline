@@ -56,15 +56,27 @@ def split_valid_invalid(df: DataFrame):
     """Split raw sales into (valid cleansed, invalid with reasons).
 
     A row is invalid when its sale_id is missing/blank, its sale_date
-    does not parse, its quantity is missing or <= 0, or its unit_price
-    is missing or negative. Casts that fail produce NULL in Spark, so
-    checking the parsed columns for NULL catches both absent values
-    and unparseable text ("12/13/2026", "ten") in one test.
+    does not parse, its quantity is missing, fractional or <= 0, or
+    its unit_price is missing or negative. Casts that fail produce
+    NULL in Spark, so checking the parsed columns for NULL catches
+    both absent values and unparseable text ("12/13/2026", "ten") in
+    one test.
+
+    Quantity is parsed as a decimal first, never cast straight to
+    int: Spark truncates on cast, so ``cast("2.9" as int)`` is 2, not
+    NULL — a fractional quantity (weighed goods, a misplaced decimal
+    point) used to land in curated as a whole number with the amount
+    computed on the truncated value, and nothing anywhere said so.
+    Parsing wide and comparing against the truncated value rejects
+    2.9 while still accepting "2.0", whose value really is whole.
     """
     validate_columns(df.columns)
     typed = (df
              .withColumn("_sale_date", F.to_date("sale_date"))
-             .withColumn("_quantity", F.col("quantity").cast("int"))
+             .withColumn("_quantity_decimal",
+                         F.col("quantity").cast("decimal(38,18)"))
+             .withColumn("_quantity",
+                         F.col("_quantity_decimal").cast("int"))
              .withColumn("_unit_price",
                          F.col("unit_price").cast("decimal(12,2)")))
     # concat_ws skips NULLs, so each broken rule contributes its
@@ -76,8 +88,17 @@ def split_valid_invalid(df: DataFrame):
                F.lit("missing sale_id")),
         F.when(F.col("_sale_date").isNull(),
                F.lit("unparseable sale_date")),
-        F.when(F.col("_quantity").isNull() | (F.col("_quantity") <= 0),
-               F.lit("quantity missing or <= 0")),
+        # Fractional test: decimal != its bigint truncation. For a
+        # value too large for bigint the cast is NULL and the
+        # comparison is NULL, but the too-large check below still
+        # fires (TRUE OR NULL is TRUE), so no row slips through.
+        F.when(F.col("_quantity_decimal").isNull()
+               | (F.col("_quantity_decimal") <= 0)
+               | (F.col("_quantity_decimal")
+                  != F.col("_quantity_decimal").cast("bigint")),
+               F.lit("quantity missing, fractional or <= 0")),
+        F.when(F.col("_quantity_decimal") > 2147483647,
+               F.lit("quantity too large")),
         F.when(F.col("_unit_price").isNull() | (F.col("_unit_price") < 0),
                F.lit("unit_price missing or negative")),
     )
@@ -98,8 +119,8 @@ def split_valid_invalid(df: DataFrame):
              .withColumn("year", F.year("sale_date"))
              .withColumn("month", F.month("sale_date"))
              .withColumn("day", F.dayofmonth("sale_date"))
-             .drop("_sale_date", "_quantity", "_unit_price",
-                   "rejection_reason"))
+             .drop("_sale_date", "_quantity", "_quantity_decimal",
+                   "_unit_price", "rejection_reason"))
     return valid, invalid
 
 
