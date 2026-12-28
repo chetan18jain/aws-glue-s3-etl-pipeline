@@ -57,7 +57,7 @@ def split_valid_invalid(df: DataFrame):
 
     A row is invalid when its sale_id is missing/blank, its sale_date
     does not parse, its quantity is missing, fractional or <= 0, or
-    its unit_price is missing or negative. Casts that fail produce
+    its unit_price is missing, negative, or not exact to the cent. Casts that fail produce
     NULL in Spark, so checking the parsed columns for NULL catches
     both absent values and unparseable text ("12/13/2026", "ten") in
     one test.
@@ -69,6 +69,13 @@ def split_valid_invalid(df: DataFrame):
     computed on the truncated value, and nothing anywhere said so.
     Parsing wide and comparing against the truncated value rejects
     2.9 while still accepting "2.0", whose value really is whole.
+
+    Unit price gets the same treatment for the mirror-image reason:
+    casting straight to decimal(12,2) ROUNDS instead of failing, so
+    "10.999" used to land in curated as 11.00 with amount computed on
+    a price nobody charged. Parsing wide and comparing against the
+    cent-exact value rejects sub-cent prices while still accepting
+    "10.990", whose value really is exact to the cent.
     """
     validate_columns(df.columns)
     typed = (df
@@ -77,8 +84,10 @@ def split_valid_invalid(df: DataFrame):
                          F.col("quantity").cast("decimal(38,18)"))
              .withColumn("_quantity",
                          F.col("_quantity_decimal").cast("int"))
+             .withColumn("_unit_price_wide",
+                         F.col("unit_price").cast("decimal(38,18)"))
              .withColumn("_unit_price",
-                         F.col("unit_price").cast("decimal(12,2)")))
+                         F.col("_unit_price_wide").cast("decimal(12,2)")))
     # concat_ws skips NULLs, so each broken rule contributes its
     # reason and a clean row ends up with an empty string.
     reason = F.concat_ws(
@@ -99,8 +108,16 @@ def split_valid_invalid(df: DataFrame):
                F.lit("quantity missing, fractional or <= 0")),
         F.when(F.col("_quantity_decimal") > 2147483647,
                F.lit("quantity too large")),
-        F.when(F.col("_unit_price").isNull() | (F.col("_unit_price") < 0),
-               F.lit("unit_price missing or negative")),
+        # Sub-cent test: wide != cent-exact cast means the cast
+        # would round. For a price too large for decimal(12,2) the
+        # cast is NULL and the comparison is NULL, but the too-large
+        # check still fires (TRUE OR NULL is TRUE).
+        F.when(F.col("_unit_price_wide").isNull()
+               | (F.col("_unit_price_wide") < 0)
+               | (F.col("_unit_price_wide") != F.col("_unit_price")),
+               F.lit("unit_price missing, negative or sub-cent")),
+        F.when(F.col("_unit_price_wide") > 9999999999.99,
+               F.lit("unit_price too large")),
     )
     checked = typed.withColumn("rejection_reason", reason)
 
@@ -120,7 +137,8 @@ def split_valid_invalid(df: DataFrame):
              .withColumn("month", F.month("sale_date"))
              .withColumn("day", F.dayofmonth("sale_date"))
              .drop("_sale_date", "_quantity", "_quantity_decimal",
-                   "_unit_price", "rejection_reason"))
+                   "_unit_price", "_unit_price_wide",
+                   "rejection_reason"))
     return valid, invalid
 
 
