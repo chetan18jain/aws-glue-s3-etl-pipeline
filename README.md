@@ -104,7 +104,14 @@ value. `"2.0"` still passes: its value really is whole. Unit price is
 guarded the same way against the mirror-image cast: straight to
 `decimal(12,2)` it rounds instead of failing, so `"10.999"` used to
 land as 11.00; parsed wide and compared with its cent-exact value,
-a sub-cent price is rejected while `"10.990"` still passes. Both callers log the rejected count, and the local
+a sub-cent price is rejected while `"10.990"` still passes. Duplicate
+`sale_id`s get the same treatment: there is no `updated_at` to say
+which version is newer, so two otherwise-valid rows sharing an id
+but differing in date, quantity, price or any other column are both
+rejected as conflicting duplicates — `dropDuplicates` alone would
+keep an arbitrary one and curated revenue would depend on shuffle
+order. Exact duplicates still collapse to one row (the id is trimmed
+first, so `" S1"` and `"S1"` are the same sale). Both callers log the rejected count, and the local
 runner prints the rejected rows; writing them to a quarantine prefix
 is the natural next step. A raw extract missing a required column
 fails before any Spark job starts, with the missing names listed.
@@ -151,11 +158,13 @@ python -m pytest tests/        # from the repo root
 
 Two things the tests deliberately do **not** assert:
 
-- **Which duplicate survives.** `dropDuplicates(["sale_id"])` keeps
-  one row per key but does not promise which one — so test the row
-  count and the surviving values, not the identity of the kept row.
-  (If "latest wins" ever matters, the dedupe needs an explicit
-  ordering, as in the kafka-spark-streaming-pipeline loader.)
+- **Which duplicate survives.** Only exact duplicates reach the
+  dedupe now — conflicting versions of a `sale_id` are rejected
+  before it — so the surviving row's values are the same whichever
+  copy `dropDuplicates` keeps. Test the row count and values, not
+  the identity of the kept row. (If "latest wins" ever matters, the
+  source needs an `updated_at` and the dedupe an explicit ordering,
+  as in the kafka-spark-streaming-pipeline loader.)
 - **The Glue job itself.** `glue_job.py` imports `awsglue`, which
   does not exist outside the Glue runtime, so it cannot run locally.
   That is fine as long as it stays thin: anything untestable in the
