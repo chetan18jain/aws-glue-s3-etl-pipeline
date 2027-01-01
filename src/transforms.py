@@ -76,9 +76,21 @@ def split_valid_invalid(df: DataFrame):
     a price nobody charged. Parsing wide and comparing against the
     cent-exact value rejects sub-cent prices while still accepting
     "10.990", whose value really is exact to the cent.
+
+    Duplicate sale_ids are only deduped when they agree. There is no
+    updated_at column to say which version is newer, so when two
+    otherwise-valid rows share a sale_id but differ in date, quantity,
+    price or any other column, dropDuplicates would keep an arbitrary
+    one and curated revenue would depend on shuffle order. Both
+    versions are rejected as conflicting duplicates instead; exact
+    duplicates (including "2" vs "2.0", which parse to the same
+    value) still collapse to one row. The key is trimmed first, so
+    " S1" and "S1" are the same sale, not two sales.
     """
     validate_columns(df.columns)
     typed = (df
+             .withColumn("_sale_id",
+                         F.trim(F.col("sale_id").cast("string")))
              .withColumn("_sale_date", F.to_date("sale_date"))
              .withColumn("_quantity_decimal",
                          F.col("quantity").cast("decimal(38,18)"))
@@ -92,8 +104,7 @@ def split_valid_invalid(df: DataFrame):
     # reason and a clean row ends up with an empty string.
     reason = F.concat_ws(
         "; ",
-        F.when(F.col("sale_id").isNull()
-               | (F.trim(F.col("sale_id").cast("string")) == ""),
+        F.when(F.col("_sale_id").isNull() | (F.col("_sale_id") == ""),
                F.lit("missing sale_id")),
         F.when(F.col("_sale_date").isNull(),
                F.lit("unparseable sale_date")),
@@ -121,6 +132,34 @@ def split_valid_invalid(df: DataFrame):
     )
     checked = typed.withColumn("rejection_reason", reason)
 
+    # Conflicting-duplicate check, over otherwise-valid rows only: a
+    # valid row paired with an already-rejected row of the same id is
+    # not a conflict, the bad version is already out. countDistinct
+    # over a struct of the parsed values (plus every other column,
+    # compared exactly) counts distinct versions per sale_id; more
+    # than one means the versions disagree and neither can be trusted
+    # to be the sale. The left join leaves _versions NULL for rows
+    # that were already invalid (their _sale_id matches no candidate
+    # group, or is NULL/blank), and NULL > 1 is not true, so their
+    # original reasons stand alone.
+    extra_columns = [c for c in df.columns if c not in REQUIRED_COLUMNS]
+    version = F.struct(
+        F.col("_sale_date"), F.col("_quantity_decimal"),
+        F.col("_unit_price_wide"),
+        *[F.col(c).cast("string") for c in extra_columns])
+    versions = (checked.filter(F.col("rejection_reason") == "")
+                .groupBy("_sale_id")
+                .agg(F.countDistinct(version).alias("_versions")))
+    checked = checked.join(versions, on="_sale_id", how="left")
+    checked = checked.withColumn(
+        "rejection_reason",
+        F.concat_ws(
+            "; ",
+            F.when(F.col("rejection_reason") != "",
+                   F.col("rejection_reason")),
+            F.when(F.col("_versions") > 1,
+                   F.lit("conflicting duplicate sale_id"))))
+
     # Invalid rows keep every original column (evidence, not the
     # half-parsed version) plus the reasons; they are not deduped —
     # two identical bad rows are two bad rows.
@@ -128,7 +167,8 @@ def split_valid_invalid(df: DataFrame):
         *df.columns, "rejection_reason")
 
     valid = (checked.filter(F.col("rejection_reason") == "")
-             .dropDuplicates(["sale_id"])
+             .dropDuplicates(["_sale_id"])
+             .withColumn("sale_id", F.col("_sale_id"))
              .withColumn("sale_date", F.col("_sale_date"))
              .withColumn("quantity", F.col("_quantity"))
              .withColumn("unit_price", F.col("_unit_price"))
@@ -136,9 +176,13 @@ def split_valid_invalid(df: DataFrame):
              .withColumn("year", F.year("sale_date"))
              .withColumn("month", F.month("sale_date"))
              .withColumn("day", F.dayofmonth("sale_date"))
-             .drop("_sale_date", "_quantity", "_quantity_decimal",
-                   "_unit_price", "_unit_price_wide",
-                   "rejection_reason"))
+             .drop("_sale_id", "_sale_date", "_quantity",
+                   "_quantity_decimal", "_unit_price",
+                   "_unit_price_wide", "_versions",
+                   "rejection_reason")
+             # The versions join moves _sale_id to the front; restore
+             # the original column order plus the derived columns.
+             .select(*df.columns, "amount", "year", "month", "day"))
     return valid, invalid
 
 
